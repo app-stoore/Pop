@@ -1,0 +1,200 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        id: loc
+        run: |
+          ZIP=$(find . -maxdepth 2 -iname 'app_store*.zip' -not -path './.git/*' | head -1)
+          if [ -n "$ZIP" ]; then
+            echo "فك الضغط: $ZIP"
+            mkdir -p /tmp/proj
+            unzip -q -o "$ZIP" -d /tmp/proj
+          else
+            echo "لا يوجد zip، سأستخدم ملفات المستودع مباشرة"
+            mkdir -p /tmp/proj
+            cp -r . /tmp/proj/
+          fi
+          MAIN=$(find /tmp/proj -name main.dart -path '*/lib/*' | head -1)
+          if [ -z "$MAIN" ]; then
+            echo "::error::لم أجد lib/main.dart. الملفات الموجودة:"
+            find /tmp/proj -type f | head -40
+            exit 1
+          fi
+          DIR=$(dirname "$(dirname "$MAIN")")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "المشروع في: $DIR"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: false
+
+      - name: Generate Android platform files
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          cp -r lib /tmp/lib_bak
+          cp pubspec.yaml /tmp/pubspec_bak.yaml
+          flutter create --platforms=android --org com.appstore --project-name app_store .
+          rm -rf lib test
+          cp -r /tmp/lib_bak lib
+          cp /tmp/pubspec_bak.yaml pubspec.yaml
+
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES"/>\n    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>\n    <application#' "$M"
+          sed -i 's#android:label="[^"]*"#android:label="المتجر"#' "$M"
+
+          KT=$(find android -name MainActivity.kt | head -1)
+          PKG=$(grep -m1 '^package' "$KT")
+          {
+            echo "$PKG"
+            cat <<'KOT'
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageInstaller
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+
+          class MainActivity : FlutterActivity() {
+              private lateinit var channel: MethodChannel
+              private val action = "store.INSTALL_RESULT"
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                      if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                          val confirm: Intent? = if (Build.VERSION.SDK_INT >= 33)
+                              i.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                          else @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_INTENT)
+                          confirm?.let { it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(it) }
+                      } else {
+                          channel.invokeMethod("installResult", mapOf(
+                              "status" to st,
+                              "msg" to (i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""),
+                              "pkg" to (i.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME) ?: "")))
+                      }
+                  }
+              }
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "store/pm")
+                  val f = IntentFilter(action)
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
+                  else registerReceiver(receiver, f)
+                  channel.setMethodCallHandler { call, result ->
+                      val pkg = call.argument<String>("pkg") ?: ""
+                      when (call.method) {
+                          "versionCode" -> result.success(
+                              try {
+                                  val p = packageManager.getPackageInfo(pkg, 0)
+                                  if (Build.VERSION.SDK_INT >= 28) p.longVersionCode.toInt()
+                                  else @Suppress("DEPRECATION") p.versionCode
+                              } catch (e: Exception) { -1 })
+                          "launch" -> {
+                              val i = packageManager.getLaunchIntentForPackage(pkg)
+                              if (i != null) { startActivity(i); result.success(true) } else result.success(false)
+                          }
+                          "uninstall" -> {
+                              startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
+                              result.success(true)
+                          }
+                          "canInstall" -> result.success(
+                              if (Build.VERSION.SDK_INT >= 26) packageManager.canRequestPackageInstalls() else true)
+                          "installSettings" -> {
+                              startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                  Uri.parse("package:$packageName")))
+                              result.success(true)
+                          }
+                          "install" -> {
+                              try {
+                                  install(call.argument<String>("path") ?: "", call.argument<Boolean>("update") ?: false)
+                                  result.success(true)
+                              } catch (e: Exception) { result.success(false) }
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              private fun install(path: String, update: Boolean) {
+                  val pi = packageManager.packageInstaller
+                  val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                  if (Build.VERSION.SDK_INT >= 31) params.setRequireUserAction(
+                      if (update) PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                      else PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                  if (Build.VERSION.SDK_INT >= 34) params.setRequestUpdateOwnership(true)
+                  val id = pi.createSession(params)
+                  val file = File(path)
+                  pi.openSession(id).use { s ->
+                      file.inputStream().use { ins ->
+                          s.openWrite("base.apk", 0, file.length()).use { out ->
+                              ins.copyTo(out)
+                              s.fsync(out)
+                          }
+                      }
+                      val intent = Intent(action).setPackage(packageName)
+                      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                          (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                      s.commit(PendingIntent.getBroadcast(this, id, intent, flags).intentSender)
+                  }
+              }
+
+              override fun onDestroy() {
+                  try { unregisterReceiver(receiver) } catch (e: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          KOT
+          } > "$KT"
+
+      - name: Add Google Sans Flex font (best effort)
+        working-directory: ${{ steps.loc.outputs.dir }}
+        continue-on-error: true
+        run: |
+          URL=$(curl -fsSL https://api.github.com/repos/google/fonts/contents/ofl/googlesansflex | python3 -c "import sys,json; fs=[f for f in json.load(sys.stdin) if f['name'].endswith('.ttf')]; print(fs[0]['download_url'] if fs else '')")
+          if [ -n "$URL" ]; then
+            mkdir -p assets/fonts
+            curl -fsSL "$URL" -o assets/fonts/GoogleSansFlex.ttf
+            if [ "$(stat -c%s assets/fonts/GoogleSansFlex.ttf)" -gt 10000 ]; then
+              printf '\n  fonts:\n    - family: GoogleSansFlex\n      fonts:\n        - asset: assets/fonts/GoogleSansFlex.ttf\n' >> pubspec.yaml
+              echo "تمت إضافة الخط"
+            else
+              rm -rf assets/fonts
+            fi
+          fi
+
+      - name: Get packages
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build release APK
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: flutter build apk --release --dart-define=API_URL=${{ vars.API_URL }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-store-apk
+          path: ${{ steps.loc.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
